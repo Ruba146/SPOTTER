@@ -15,7 +15,7 @@ from urllib.parse import parse_qs, urlparse
 
 ROOT_DIR = Path(__file__).resolve().parent
 HOST = os.getenv("OILSCAN_HOST", "0.0.0.0")
-PORT = int(os.getenv("OILSCAN_PORT", "8000"))
+PORT = int(os.getenv("PORT", os.getenv("OILSCAN_PORT", "8000")))
 MODEL_PATH = os.getenv("OILSCAN_MODEL", str(ROOT_DIR / "best.pt"))
 CONFIDENCE = float(os.getenv("OILSCAN_CONFIDENCE", "0.60"))
 IMAGE_DIR = Path(os.getenv("OILSCAN_IMAGE_DIR", str(ROOT_DIR / "images")))
