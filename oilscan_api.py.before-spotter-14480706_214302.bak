@@ -1,0 +1,239 @@
+"""OilScan LAN API, dashboard, robot control and YOLO inference."""
+from __future__ import annotations
+
+import cgi
+import json
+import os
+import re
+import threading
+import time
+import urllib.request
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlparse
+
+ROOT_DIR = Path(__file__).resolve().parent
+HOST = os.getenv("OILSCAN_HOST", "0.0.0.0")
+PORT = int(os.getenv("OILSCAN_PORT", "8000"))
+MODEL_PATH = os.getenv("OILSCAN_MODEL", str(ROOT_DIR / "best.pt"))
+CONFIDENCE = float(os.getenv("OILSCAN_CONFIDENCE", "0.60"))
+IMAGE_DIR = Path(os.getenv("OILSCAN_IMAGE_DIR", str(ROOT_DIR / "images")))
+HISTORY_FILE = ROOT_DIR / "observations.jsonl"
+MAX_IMAGE_BYTES = 12_000_000
+DASHBOARD_VERSION = "2026.12.15-event-resume"
+
+camera_lock = threading.Lock()
+camera_ip: str | None = None
+camera_last_seen = 0.0
+robot_ready = False
+session_started_at = None
+MODEL = None
+MODEL_ERROR = None
+
+try:
+    from ultralytics import YOLO
+    MODEL = YOLO(MODEL_PATH)
+except Exception as exc:
+    MODEL_ERROR = str(exc)
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def analyze(image_path: Path) -> dict:
+    if MODEL is None:
+        return {"status": "uncertain", "reason": "model_unavailable", "detections": []}
+    try:
+        detections = []
+        for result in MODEL.predict(source=str(image_path), verbose=False):
+            for box in result.boxes or []:
+                confidence = float(box.conf[0].item())
+                class_id = int(box.cls[0].item())
+                detections.append({"class": str(result.names.get(class_id, class_id)),
+                                   "confidence": round(confidence, 4),
+                                   "box": [round(float(v), 1) for v in box.xyxy[0].tolist()]})
+        detections.sort(key=lambda item: item["confidence"], reverse=True)
+        if not detections:
+            return {"status": "uncertain", "reason": "no_detection", "detections": []}
+        if detections[0]["confidence"] < CONFIDENCE:
+            return {"status": "uncertain", "reason": "low_confidence", "detections": detections}
+        return {"status": "classified", "label": detections[0]["class"],
+                "confidence": detections[0]["confidence"], "detections": detections}
+    except Exception as exc:
+        return {"status": "uncertain", "reason": "inference_error", "message": str(exc), "detections": []}
+
+
+def save_observation(image_bytes: bytes, robot_id: str, event_id: str,
+                     sensor_data: dict, distance_mm: int, uptime_ms: int,
+                     frame_index: int) -> dict:
+    if not image_bytes or len(image_bytes) > MAX_IMAGE_BYTES:
+        raise ValueError("empty_or_too_large_image")
+    if not image_bytes.startswith(b"\xff\xd8"):
+        raise ValueError("jpeg_required")
+    IMAGE_DIR.mkdir(parents=True, exist_ok=True)
+    safe_id = re.sub(r"[^A-Za-z0-9_-]", "_", robot_id)[:80]
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    image_path = IMAGE_DIR / f"{safe_id}_{stamp}.jpg"
+    image_path.write_bytes(image_bytes)
+    result = analyze(image_path)
+    observation = {"robot_id": robot_id, "event_id": event_id,
+                   "timestamp": utc_now(), "frame_index": frame_index,
+                   "sensor_data": sensor_data, "estimated_distance_mm": distance_mm,
+                   "sensor_uptime_ms": uptime_ms, "image": image_path.name,
+                   "image_url": f"/images/{image_path.name}", **result}
+    with HISTORY_FILE.open("a", encoding="utf-8") as history:
+        history.write(json.dumps(observation, ensure_ascii=False) + "\n")
+    return observation
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "OilScanLAN/2.0"
+
+    def send_json(self, status: int, value: dict) -> None:
+        data = json.dumps(value, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def read_body(self, limit: int) -> bytes:
+        length = int(self.headers.get("Content-Length", "0"))
+        if length < 0 or length > limit:
+            raise ValueError("request_too_large")
+        return self.rfile.read(length)
+
+    def do_GET(self) -> None:
+        path = urlparse(self.path).path
+        if path == "/health":
+            return self.send_json(200, {"service": "OilScan API", "status": "ready",
+                                        "dashboard_version": DASHBOARD_VERSION,
+                                        "model_loaded": MODEL is not None, "model_error": MODEL_ERROR,
+                                        "confidence_threshold": CONFIDENCE})
+        if path == "/api/robot/status":
+            with camera_lock:
+                online = bool(camera_ip and time.time() - camera_last_seen < 30)
+                return self.send_json(200, {"camera_online": online,
+                                            "camera_ip": camera_ip if online else None,
+                                            "robot_ready": robot_ready if online else False,
+                                            "last_seen": camera_last_seen if online else None})
+        if path == "/api/history":
+            try:
+                items = [json.loads(line) for line in HISTORY_FILE.read_text(encoding="utf-8").splitlines()[-100:]] if HISTORY_FILE.exists() else []
+                # Show persisted observations after service restarts as well.
+                return self.send_json(200, {"items": items[::-1]})
+            except Exception as exc:
+                return self.send_json(500, {"error": "history_read_failed", "message": str(exc)})
+        if path.startswith("/images/"):
+            image_path = IMAGE_DIR / Path(path.removeprefix("/images/")).name
+            if not image_path.is_file():
+                return self.send_json(404, {"error": "image_not_found"})
+            data = image_path.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            return self.wfile.write(data)
+        if path == "/":
+            page = DASHBOARD.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(page)))
+            self.end_headers()
+            return self.wfile.write(page)
+        return self.send_json(404, {"error": "not_found"})
+
+    def do_POST(self) -> None:
+        global camera_ip, camera_last_seen, robot_ready
+        path = urlparse(self.path).path
+        try:
+            if path == "/api/robot/register":
+                payload = self.read_body(2048)
+                info = json.loads(payload.decode("utf-8")) if payload else {}
+                with camera_lock:
+                    camera_ip = self.client_address[0]
+                    camera_last_seen = time.time()
+                    robot_ready = bool(info.get("robot_ready", False))
+                return self.send_json(200, {"registered": True, "camera_ip": camera_ip})
+
+            if path == "/api/robot/command":
+                payload = json.loads(self.read_body(2048).decode("utf-8"))
+                command = str(payload.get("command", "")).upper()
+                if command not in {"START", "STOP"}:
+                    return self.send_json(400, {"error": "command_must_be_START_or_STOP"})
+                with camera_lock:
+                    ip = camera_ip if camera_ip and time.time() - camera_last_seen < 30 else None
+                    ready = robot_ready
+                if not ip:
+                    return self.send_json(503, {"error": "camera_offline"})
+                if command == "START" and not ready:
+                    return self.send_json(409, {"error": "robot_not_ready"})
+                request = urllib.request.Request(f"http://{ip}/command", data=command.encode("ascii"),
+                                                 headers={"Content-Type": "text/plain"}, method="POST")
+                try:
+                    with urllib.request.urlopen(request, timeout=4) as response:
+                        reply = response.read(2048).decode("utf-8", errors="replace")
+                except Exception as exc:
+                    return self.send_json(502, {"error": "camera_command_failed", "message": str(exc)})
+                return self.send_json(200, {"sent": True, "command": command, "camera_reply": reply})
+
+            if path != "/api/robot/observations":
+                return self.send_json(404, {"error": "not_found"})
+            content_type = self.headers.get("Content-Type", "").lower()
+            if content_type.startswith("image/jpeg"):
+                image_bytes = self.read_body(MAX_IMAGE_BYTES)
+                robot_id = self.headers.get("X-Robot-Id", "OILSCAN-01")[:80]
+                event_id = self.headers.get("X-Event-Id", "")[:80]
+                try:
+                    sensor_data = json.loads(self.headers.get("X-Sensor-Data", "{}"))
+                except json.JSONDecodeError:
+                    sensor_data = {}
+                distance_mm = int(self.headers.get("X-Estimated-Distance-Mm", "0") or 0)
+                uptime_ms = int(self.headers.get("X-Sensor-Uptime-Ms", "0") or 0)
+                frame_index = int(self.headers.get("X-Frame-Index", "0") or 0)
+            elif content_type.startswith("multipart/form-data"):
+                form = cgi.FieldStorage(fp=self.rfile, headers=self.headers,
+                                        environ={"REQUEST_METHOD": "POST", "CONTENT_TYPE": self.headers.get("Content-Type", ""),
+                                                 "CONTENT_LENGTH": self.headers.get("Content-Length", "0")})
+                image_field = form["image"]
+                if isinstance(image_field, list):
+                    image_field = image_field[0]
+                image_bytes = image_field.file.read(MAX_IMAGE_BYTES + 1) if getattr(image_field, "file", None) else b""
+                robot_id = str(form.getfirst("robot_id", "OILSCAN-01"))[:80]
+                event_id = str(form.getfirst("event_id", ""))[:80]
+                try:
+                    sensor_data = json.loads(form.getfirst("sensor_data", "{}"))
+                except json.JSONDecodeError:
+                    sensor_data = {}
+                distance_mm = int(form.getfirst("estimated_distance_mm", "0") or 0)
+                uptime_ms = int(form.getfirst("sensor_uptime_ms", "0") or 0)
+                frame_index = int(form.getfirst("frame_index", "0") or 0)
+            else:
+                return self.send_json(415, {"error": "jpeg_or_multipart_required"})
+
+            record = save_observation(image_bytes, robot_id, event_id, sensor_data,
+                                      distance_mm, uptime_ms, frame_index)
+            return self.send_json(200, record)
+        except (ValueError, json.JSONDecodeError) as exc:
+            return self.send_json(400, {"error": str(exc) or "invalid_request"})
+        except Exception as exc:
+            return self.send_json(500, {"error": "request_failed", "message": str(exc)})
+
+    def log_message(self, fmt: str, *args) -> None:
+        print(f"[{self.log_date_time_string()}] {fmt % args}")
+
+
+DASHBOARD = """<!doctype html><html lang=\"ar\" dir=\"rtl\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>OilScan</title>
+<style>body{font-family:Segoe UI,Tahoma,sans-serif;background:#f3f6f8;color:#17212b;margin:0}header{background:#102a43;color:white;padding:22px 6vw}main{max-width:1100px;margin:24px auto;padding:0 18px}.panel,.card{background:white;border-radius:14px;padding:18px;margin-bottom:16px;box-shadow:0 2px 12px #102a4312}.row{display:flex;gap:12px;align-items:center;flex-wrap:wrap}.badge{padding:6px 12px;border-radius:20px;background:#e9eef2}.online,.classified{color:#087443}.offline,.uncertain{color:#996500}button{border:0;border-radius:9px;padding:12px 22px;font-size:16px;cursor:pointer;background:#087443;color:#fff}button.stop{background:#a52e2e}button:disabled{opacity:.45;cursor:not-allowed}.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:14px}.card img{width:100%;max-height:220px;object-fit:contain;background:#eef2f4;border-radius:8px}small{color:#607080}</style>
+<header><h1>OilScan</h1><div>تحكم بالروبوت وتحليل بقع السوائل</div></header><main><section class=\"panel\"><div class=\"row\"><strong id=\"camera\">جارٍ البحث عن الروبوت…</strong><span id=\"model\" class=\"badge\"></span><span id=\"cameraIp\"></span></div><p>اللابتوب والروبوت يجب أن يكونا على شبكة الراوتر نفسها. لا تحتاج لتوصيل اللابتوب بشبكة نقطة وصول الكاميرا.</p><div class=\"row\"><button id=\"start\" onclick=\"sendCommand('START')\" disabled>ابدأ المسح</button><button class=\"stop\" onclick=\"sendCommand('STOP')\">إيقاف</button><span id=\"message\"></span></div></section><h2>الحالات المكتشفة</h2><section id=\"items\" class=\"grid\"></section></main>
+<script>const ar={oil:'زيت',water:'ماء',coolant:'سائل تبريد',fuel:'وقود',hydraulic_fluid:'سائل هيدروليكي',chemical_other:'سائل كيميائي آخر'};const reasons={low_confidence:'ثقة النموذج أقل من الحد المطلوب',no_detection:'لم يعثر النموذج على بقعة واضحة',model_unavailable:'نموذج AI غير متاح',inference_error:'تعذر تحليل الصورة'};async function refresh(){try{let [h,c,d]=await Promise.all([fetch('/health').then(r=>r.json()),fetch('/api/robot/status').then(r=>r.json()),fetch('/api/history').then(r=>r.json())]);document.querySelector('#model').textContent=h.model_loaded?'نموذج AI جاهز':'النموذج غير محمّل';document.querySelector('#camera').textContent=c.camera_online?(c.robot_ready?'الكاميرا والروبوت متصلان وجاهزان':'الكاميرا متصلة؛ الروبوت يعاير أو غير جاهز'):'الكاميرا غير متصلة';document.querySelector('#camera').className=c.camera_online?'online':'offline';document.querySelector('#cameraIp').textContent=c.camera_ip?`IP: ${c.camera_ip}`:'';document.querySelector('#start').disabled=!(c.camera_online&&c.robot_ready);document.querySelector('#items').innerHTML=d.items.map(x=>{const best=x.detections?.[0];const likely=best?' (\u0627\u0644\u0623\u0642\u0631\u0628: '+(ar[best.class]||best.class)+')':'';const title=x.status==='classified'?(ar[x.label]||x.label):'\u063a\u064a\u0631 \u0645\u0624\u0643\u062f\u0629'+likely;const score=x.confidence??best?.confidence;const why=x.reason?(reasons[x.reason]||x.reason):'';return `<article class="card"><img src="${x.image_url}"><h3 class="${x.status}">${title}</h3><div>\u0627\u0644\u062b\u0642\u0629: ${score==null?'—':Math.round(score*100)+'%'}</div>${why?`<div>\u0633\u0628\u0628 \u0639\u062f\u0645 \u0627\u0644\u062a\u0623\u0643\u064a\u062f: ${why}</div>`:''}<div>\u0627\u0644\u0645\u0633\u0627\u0641\u0629 \u0627\u0644\u062a\u0642\u062f\u064a\u0631\u064a\u0629 \u0645\u0646 \u0628\u062f\u0627\u064a\u0629 \u0627\u0644\u0645\u0633\u062d: ${x.estimated_distance_mm??0} \u0645\u0645</div><div>\u0642\u0631\u0627\u0621\u0627\u062a IR: ${JSON.stringify(x.sensor_data||{})}</div><small>${x.event_id||''} · ${new Date(x.timestamp).toLocaleString('ar')}</small></article>`}).join('')||'<p>\u0644\u0627 \u062a\u0648\u062c\u062f \u062d\u0627\u0644\u0627\u062a \u062d\u062a\u0649 \u0627\u0644\u0622\u0646.</p>'}catch(e){document.querySelector('#camera').textContent='الخدمة غير متاحة'}}async function sendCommand(command){let m=document.querySelector('#message');m.textContent=command==='START'?'إرسال أمر البدء…':'إرسال أمر الإيقاف…';try{let r=await fetch('/api/robot/command',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({command})});let d=await r.json();m.textContent=r.ok?(command==='START'?'بدأ المسح':'تم الإيقاف'):(d.message||d.error||'تعذر إرسال الأمر')}catch(e){m.textContent='تعذر الاتصال بالـAPI'}refresh()}refresh();setInterval(refresh,2500)</script></html>"""
+
+
+if __name__ == "__main__":
+    session_started_at = utc_now()
+    IMAGE_DIR.mkdir(parents=True, exist_ok=True)
+    print(f"OilScan API listening on http://{HOST}:{PORT}")
+    print(f"YOLO model: {MODEL_PATH if MODEL else 'not loaded'}")
+    ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()

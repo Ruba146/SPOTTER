@@ -1,0 +1,70 @@
+$ErrorActionPreference = 'Stop'
+$root = 'C:\OilScan-Camera'
+$python = 'C:\Users\rubro\Documents\Codex\2026-11-26\referenced-chatgpt-conversation-this-is-an\.venv\Scripts\python.exe'
+$localUrl = 'http://127.0.0.1:8000'
+$lanUrl = 'http://192.168.1.54:8000'
+$requiredDashboardVersion = '2026.12.15-router-control'
+$stdout = Join-Path $root 'oilscan-api.log'
+$stderr = Join-Path $root 'oilscan-api-error.log'
+
+if (-not (Test-Path -LiteralPath $python)) { throw "Python with YOLO was not found: $python" }
+if (-not (Test-Path -LiteralPath (Join-Path $root 'best.pt'))) { throw 'best.pt is missing from C:\OilScan-Camera.' }
+$env:OILSCAN_MODEL = Join-Path $root 'best.pt'
+$env:OILSCAN_HOST = '0.0.0.0'
+$env:OILSCAN_PORT = '8000'
+$env:OILSCAN_IMAGE_DIR = Join-Path $root 'images'
+
+# If the old OilScan API owns port 8000, stop only that confirmed OilScan process
+# so the current dashboard source can start on the same address.
+$existing = $null
+try { $existing = Invoke-RestMethod -Uri "$localUrl/health" -TimeoutSec 2 } catch { }
+if ($existing) {
+    if ($existing.service -ne 'OilScan API') { throw 'Port 8000 is used by another application. Close it, then run OilScan again.' }
+    if ($existing.dashboard_version -ne $requiredDashboardVersion) {
+        $ownerPid = $null
+        try {
+            $ownerPid = (Get-NetTCPConnection -LocalPort 8000 -State Listen -ErrorAction Stop | Select-Object -First 1 -ExpandProperty OwningProcess)
+        } catch {
+            $line = netstat -ano -p tcp | Select-String ':8000\s+.*LISTENING\s+(\d+)'
+            if ($line) { $ownerPid = [int]$line.Matches[0].Groups[1].Value }
+        }
+        if (-not $ownerPid) { throw 'Old OilScan is responding on port 8000, but Windows did not reveal its process. Close the old OilScan server window and run this file again.' }
+        Stop-Process -Id $ownerPid -Force
+        $deadline = (Get-Date).AddSeconds(10)
+        do {
+            Start-Sleep -Milliseconds 300
+            try { $probe = Invoke-RestMethod -Uri "$localUrl/health" -TimeoutSec 1 } catch { $probe = $null }
+        } until (-not $probe -or (Get-Date) -ge $deadline)
+        if ($probe) { throw 'Could not close the old OilScan service on port 8000. Close its PowerShell window and retry.' }
+    }
+}
+
+$ready = $false
+try {
+    $status = Invoke-RestMethod -Uri "$localUrl/health" -TimeoutSec 2
+    $ready = ($status.service -eq 'OilScan API' -and $status.dashboard_version -eq $requiredDashboardVersion)
+} catch { }
+if (-not $ready) {
+    # Keep the API console visible so import/model/bind errors are not swallowed.
+    Start-Process -FilePath $python -ArgumentList 'oilscan_api.py' -WorkingDirectory $root -WindowStyle Normal | Out-Null
+    $deadline = (Get-Date).AddSeconds(60)
+    do {
+        Start-Sleep -Seconds 1
+        try {
+            $status = Invoke-RestMethod -Uri "$localUrl/health" -TimeoutSec 2
+            $ready = ($status.service -eq 'OilScan API' -and $status.dashboard_version -eq $requiredDashboardVersion)
+        } catch { }
+    } until ($ready -or (Get-Date) -ge $deadline)
+    if (-not $ready) {
+        Write-Host 'OilScan could not start. Recent error log:' -ForegroundColor Red
+        Get-Content -LiteralPath $stderr -Tail 30 -ErrorAction SilentlyContinue | Write-Host
+        throw 'OilScan API did not start. Check the Python path, port 8000, and error log.'
+    }
+}
+
+Write-Host "OilScan API: $localUrl"
+Write-Host "Dashboard on this laptop: $localUrl/"
+Write-Host "Dashboard on router Wi-Fi: $lanUrl/"
+Write-Host "AI model loaded: $($status.model_loaded)"
+Write-Host 'Keep the laptop on the home router Wi-Fi; the camera must join the same 2.4 GHz network.'
+Start-Process $localUrl
